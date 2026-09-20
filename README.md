@@ -62,4 +62,4 @@ node bin/cli.js this-slug-does-not-exist
 
 ## License
 
-[MIT](LICENSE) © 2026 [Nilambar Sharma](https://nilambar.net/)
+[MIT](LICENSE) © [Nilambar Sharma](https://www.nilambar.net)
