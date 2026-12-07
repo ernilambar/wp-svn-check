@@ -1,7 +1,6 @@
 # wp-svn-check
 
-CLI to check a WordPress.org plugin's SVN repo for common issues — missing
-readme, bad stable tag, missing main plugin file, missing assets, and more.
+CLI to check a WordPress.org plugin's SVN repo for common issues.
 
 ## Usage
 
@@ -32,8 +31,8 @@ its `https://wordpress.org/plugins/{slug}/` URL.
 | `3` | Plugin not found — the slug has no SVN repo on WordPress.org. |
 | `4` | Tool error — invalid slug, bad CLI usage, or the mirror was unreachable (DNS/timeout/offline). |
 
-Codes `3` and `4` are deliberately separate so a CI script can tell "the
-plugin is broken" from "the run couldn't complete — retry me".
+Codes `3` and `4` are separate so CI can distinguish a broken plugin from an
+incomplete run.
 
 ## Requirements
 
@@ -41,24 +40,7 @@ Node.js 22 or later.
 
 ## Contributing
 
-```sh
-npm install
-npm run format     # auto-fix `neostandard` violations
-npm run lint       # must be zero errors
-npm test           # node --test, no network calls
-```
-
-No test hits the real SVN mirror — HTTP is mocked via undici's `MockAgent`.
-
-### Manual Testing
-
-Before opening a PR, verify the key commands against the real CLI:
-
-```bash
-node bin/cli.js hello-dolly
-node bin/cli.js hello-dolly --format markdown
-node bin/cli.js this-slug-does-not-exist
-```
+See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
