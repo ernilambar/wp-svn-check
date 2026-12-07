@@ -362,7 +362,6 @@ export async function analyze (slug) {
 
   const assetsExists = assetsDir.exists
 
-  const trunkExists = trunkDir.exists
   const rawStableTag = readmeData.stable_tag ?? null
   const stableTag = rawStableTag && isSafeSegment(rawStableTag) ? rawStableTag : null
   const trunkVersion = phpData.Version ?? null
@@ -381,7 +380,8 @@ export async function analyze (slug) {
 
   builder
     .section('root', 'Main SVN Folder')
-    .check('trunk/ exists', trunkExists ? 'pass' : 'fail', trunkExists ? 'Found' : 'Missing')
+    // A missing trunk/ already returned not_found above, so this always passes.
+    .check('trunk/ exists', 'pass', 'Found')
     .check('tags/ exists', tagsExists ? 'pass' : 'fail', tagsExists ? 'Found' : 'Missing')
     .check('assets/ exists', assetsExists ? 'pass' : 'warn', assetsExists ? 'Found' : 'Missing — optional but recommended')
 
