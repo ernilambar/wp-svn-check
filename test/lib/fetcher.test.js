@@ -16,6 +16,18 @@ function withMockAgent (t) {
   return agent.get('https://plugins.svn.wordpress.org')
 }
 
+function response (href, isDir = false) {
+  const resourcetype = isDir
+    ? '<lp1:resourcetype><D:collection/></lp1:resourcetype>'
+    : '<lp1:resourcetype/>'
+
+  return `<D:response><D:href>${href}</D:href><D:propstat><D:prop>${resourcetype}</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>`
+}
+
+function multistatus (...responses) {
+  return `<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:">${responses.join('')}</D:multistatus>`
+}
+
 test('fetchRaw returns a real 200 response', async (t) => {
   withMockAgent(t)
     .intercept({ path: '/hello-dolly/readme.txt', method: 'GET' })
@@ -68,23 +80,51 @@ test('fetchRaw normalizes a 500 response to a transport failure', async (t) => {
   assert.equal(result.transportError, true)
 })
 
-test('fetchDirectory reports existence and parses links on 200', async (t) => {
+test('fetchRaw normalizes a 429 response to a transport failure', async (t) => {
   withMockAgent(t)
-    .intercept({ path: '/hello-dolly/', method: 'GET' })
-    .reply(200, '<a href="../">..</a><a href="trunk/">trunk/</a>')
+    .intercept({ path: '/hello-dolly/readme.txt', method: 'GET' })
+    .reply(429, 'Too Many Requests')
+
+  const result = await fetchRaw(BASE_URL, 'readme.txt')
+
+  assert.equal(result.code, 429)
+  assert.equal(result.transportError, true)
+})
+
+test('fetchDirectory sends PROPFIND with Depth: 1 and parses the multistatus', async (t) => {
+  withMockAgent(t)
+    .intercept({ path: '/hello-dolly/', method: 'PROPFIND', headers: { depth: '1' } })
+    .reply(207, multistatus(
+      response('/hello-dolly/', true),
+      response('/hello-dolly/trunk/', true),
+      response('/hello-dolly/readme.txt')
+    ))
 
   const result = await fetchDirectory(BASE_URL, '')
 
   assert.deepEqual(result, {
     exists: true,
-    items: [{ name: 'trunk/', href: 'trunk/', is_dir: true }],
+    items: [
+      { name: 'readme.txt', href: '/hello-dolly/readme.txt', is_dir: false },
+      { name: 'trunk/', href: '/hello-dolly/trunk/', is_dir: true }
+    ],
     transportError: false
   })
 })
 
-test('fetchDirectory reports non-existence on a 404 listing', async (t) => {
+test('fetchDirectory reports a file self entry as non-existent', async (t) => {
   withMockAgent(t)
-    .intercept({ path: '/hello-dolly/nope/', method: 'GET' })
+    .intercept({ path: '/hello-dolly/hello.php', method: 'PROPFIND' })
+    .reply(207, multistatus(response('/hello-dolly/hello.php')))
+
+  const result = await fetchDirectory(BASE_URL, 'hello.php')
+
+  assert.deepEqual(result, { exists: false, items: [], transportError: false })
+})
+
+test('fetchDirectory reports non-existence on a 404 response', async (t) => {
+  withMockAgent(t)
+    .intercept({ path: '/hello-dolly/nope/', method: 'PROPFIND' })
     .reply(404, 'Not Found')
 
   const result = await fetchDirectory(BASE_URL, 'nope/')
@@ -92,9 +132,32 @@ test('fetchDirectory reports non-existence on a 404 listing', async (t) => {
   assert.deepEqual(result, { exists: false, items: [], transportError: false })
 })
 
+test('fetchDirectory treats any status other than 207/404 as a transport failure', async (t) => {
+  const pool = withMockAgent(t)
+
+  for (const status of [200, 403, 405, 429, 500]) {
+    pool.intercept({ path: `/hello-dolly/status-${status}/`, method: 'PROPFIND' })
+      .reply(status, 'unexpected')
+
+    const result = await fetchDirectory(BASE_URL, `status-${status}/`)
+
+    assert.deepEqual(result, { exists: false, items: [], transportError: true }, `status ${status}`)
+  }
+})
+
+test('fetchDirectory treats an unparsable 207 body as a transport failure', async (t) => {
+  withMockAgent(t)
+    .intercept({ path: '/hello-dolly/trunk/', method: 'PROPFIND' })
+    .reply(207, 'not a multistatus document')
+
+  const result = await fetchDirectory(BASE_URL, 'trunk/')
+
+  assert.deepEqual(result, { exists: false, items: [], transportError: true })
+})
+
 test('fetchDirectory propagates transportError from a network failure', async (t) => {
   withMockAgent(t)
-    .intercept({ path: '/hello-dolly/trunk/', method: 'GET' })
+    .intercept({ path: '/hello-dolly/trunk/', method: 'PROPFIND' })
     .replyWithError(new Error('connection refused'))
 
   const result = await fetchDirectory(BASE_URL, 'trunk/')

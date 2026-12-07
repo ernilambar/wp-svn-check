@@ -2,15 +2,15 @@
 
 ## Overview
 
-Node.js CLI that checks a WordPress.org plugin's SVN repo for common issues (missing readme, bad stable tag, missing main plugin file, missing assets). ESM, Node >=22, zero `svn` binary or `api.wordpress.org` dependency.
+Node.js CLI that checks a WordPress.org plugin's SVN repo for common issues (missing readme, bad stable tag, missing main plugin file, missing assets). ESM, Node >=22, no `svn` binary; reads SVN directory listings over WebDAV PROPFIND, files over HTTP GET, and the WordPress.org plugin API 1.0 for Requires Plugins checks.
 
 ## Architecture
 
 ```
 bin/cli.js                       # entry point: parse args, run analyzer, render, set exit code
 src/lib/slug.js                  # sanitize/validate plugin slug, build base SVN URL
-src/lib/fetcher.js               # fetchRaw/fetchDirectory — HTTP layer, never throws
-src/lib/html-links.js            # parse <a href> links out of SVN directory listing HTML
+src/lib/fetcher.js               # fetchRaw/fetchDirectory — GET/PROPFIND HTTP layer, never throws
+src/lib/parse-multistatus.js     # parse WebDAV multistatus XML from a PROPFIND listing
 src/lib/parse-readme.js          # extract fields from readme.txt/.md
 src/lib/parse-plugin-headers.js  # extract fields from the main plugin PHP file's docblock
 src/lib/report.js                # fluent report/section/check builder + pass/warn/fail/info summary
@@ -39,9 +39,12 @@ npm test           # node --test, HTTP mocked via undici MockAgent
 
 Tiered so CI can distinguish plugin problems from tool problems:
 `0` all pass · `1` has warn · `2` has fail · `3` not_found (no SVN repo) ·
-`4` tool error (bad usage, invalid slug, or SVN mirror unreachable).
-`not_found` vs `unreachable` is decided by whether any resolve-phase HTTP
-request got a real response (see `src/lib/analyzer.js`).
+`4` tool error (bad usage, invalid slug, or SVN mirror unreachable, including
+a mid-run mirror failure).
+`not_found` vs `unreachable` is decided by the trunk listing: `404` means
+`not_found`; any transport failure or unexpected status at any point in the
+run means `unreachable` (exit `4`), never a partial report (see
+`src/lib/analyzer.js`).
 
 ## Conventions
 

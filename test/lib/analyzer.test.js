@@ -5,6 +5,7 @@ import { analyze } from '../../src/lib/analyzer.js'
 
 const SLUG = 'hello-dolly'
 const BASE_PATH = `/${SLUG}`
+const BASE_SVN_PATH = `/${SLUG}/`
 
 const README_TXT = `=== Hello Dolly ===
 Stable tag: 1.7.2
@@ -24,19 +25,40 @@ const PHP_HEADER = `<?php
  */
 `
 
-const ROOT_LISTING = '<a href="../">..</a><a href="assets/">assets/</a><a href="tags/">tags/</a><a href="trunk/">trunk/</a>'
-const TRUNK_LISTING = '<a href="../">..</a><a href="hello-dolly.php">hello-dolly.php</a><a href="readme.txt">readme.txt</a>'
-const TAGS_LISTING = '<a href="../">..</a><a href="1.7.2/">1.7.2/</a>'
-const ASSETS_LISTING = '<a href="../">..</a><a href="banner-772x250.png">banner-772x250.png</a><a href="icon-128x128.png">icon-128x128.png</a>'
+function response (href, isDir = false) {
+  const resourcetype = isDir
+    ? '<lp1:resourcetype><D:collection/></lp1:resourcetype>'
+    : '<lp1:resourcetype/>'
+
+  return `<D:response><D:href>${href}</D:href><D:propstat><D:prop>${resourcetype}</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>`
+}
+
+function directory (selfPath, children = []) {
+  const entries = [response(selfPath, true)]
+
+  for (const [name, isDir] of children) {
+    entries.push(response(`${selfPath}${name}`, isDir))
+  }
+
+  return `<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:">${entries.join('')}</D:multistatus>`
+}
+
+const ROOT_XML = directory(BASE_SVN_PATH, [['assets/', true], ['tags/', true], ['trunk/', true]])
+const TRUNK_XML = directory(`${BASE_SVN_PATH}trunk/`, [['hello-dolly.php', false], ['readme.txt', false]])
+const TAGS_XML = directory(`${BASE_SVN_PATH}tags/`, [['1.7.2/', true]])
+const ASSETS_XML = directory(`${BASE_SVN_PATH}assets/`, [['banner-772x250.png', false], ['icon-128x128.png', false]])
+const TAG_XML = directory(`${BASE_SVN_PATH}tags/1.7.2/`, [['hello-dolly.php', false], ['readme.txt', false]])
+
+const DIRECTORY_PATHS = new Set(['', 'trunk/', 'tags/', 'assets/', 'tags/1.7.2/'])
 
 const HEALTHY_RESPONSES = {
-  '': [200, ROOT_LISTING],
+  '': [207, ROOT_XML],
+  'trunk/': [207, TRUNK_XML],
   'trunk/readme.txt': [200, README_TXT],
-  'trunk/': [200, TRUNK_LISTING],
   'trunk/hello-dolly.php': [200, PHP_HEADER],
-  'tags/': [200, TAGS_LISTING],
-  'assets/': [200, ASSETS_LISTING],
-  'tags/1.7.2/': [200, ''],
+  'tags/': [207, TAGS_XML],
+  'assets/': [207, ASSETS_XML],
+  'tags/1.7.2/': [207, TAG_XML],
   'tags/1.7.2/readme.txt': [200, README_TXT],
   'tags/1.7.2/hello-dolly.php': [200, PHP_HEADER]
 }
@@ -53,11 +75,21 @@ function withMockAgent (t, pools = {}) {
   return agent.get('https://plugins.svn.wordpress.org')
 }
 
-function mockResponses (pool, overrides = {}) {
+function mockResponses (pool, overrides = {}, dropped = []) {
   const responses = { ...HEALTHY_RESPONSES, ...overrides }
 
+  for (const path of dropped) {
+    delete responses[path]
+  }
+
   for (const [path, [code, body]] of Object.entries(responses)) {
-    pool.intercept({ path: `${BASE_PATH}/${path}`, method: 'GET' }).reply(code, body)
+    const isDirectory = DIRECTORY_PATHS.has(path)
+
+    pool.intercept({
+      path: `${BASE_PATH}/${path}`,
+      method: isDirectory ? 'PROPFIND' : 'GET',
+      ...(isDirectory ? { headers: { depth: '1' } } : {})
+    }).reply(code, body)
   }
 }
 
@@ -87,8 +119,10 @@ test('a healthy plugin passes every check', async (t) => {
 })
 
 test('a stray file in the SVN root fails the unexpected-files check', async (t) => {
-  const rootWithStrayFile = `${ROOT_LISTING}<a href="notes.txt">notes.txt</a>`
-  mockResponses(withMockAgent(t), { '': [200, rootWithStrayFile] })
+  const listing = directory(BASE_SVN_PATH, [
+    ['assets/', true], ['tags/', true], ['trunk/', true], ['notes.txt', false]
+  ])
+  mockResponses(withMockAgent(t), { '': [207, listing] })
 
   const report = await analyze(SLUG)
 
@@ -98,8 +132,8 @@ test('a stray file in the SVN root fails the unexpected-files check', async (t) 
 })
 
 test('a loose file directly under tags/ fails the unexpected-files-at-tags check', async (t) => {
-  const tagsWithStrayFile = `${TAGS_LISTING}<a href="notes.txt">notes.txt</a>`
-  mockResponses(withMockAgent(t), { 'tags/': [200, tagsWithStrayFile] })
+  const listing = directory(`${BASE_SVN_PATH}tags/`, [['1.7.2/', true], ['notes.txt', false]])
+  mockResponses(withMockAgent(t), { 'tags/': [207, listing] })
 
   const report = await analyze(SLUG)
 
@@ -109,8 +143,10 @@ test('a loose file directly under tags/ fails the unexpected-files-at-tags check
 })
 
 test('a disallowed file extension in assets/ fails the unexpected-files check', async (t) => {
-  const assetsWithStrayFile = `${ASSETS_LISTING}<a href="notes.txt">notes.txt</a>`
-  mockResponses(withMockAgent(t), { 'assets/': [200, assetsWithStrayFile] })
+  const listing = directory(`${BASE_SVN_PATH}assets/`, [
+    ['banner-772x250.png', false], ['icon-128x128.png', false], ['notes.txt', false]
+  ])
+  mockResponses(withMockAgent(t), { 'assets/': [207, listing] })
 
   const report = await analyze(SLUG)
 
@@ -120,9 +156,11 @@ test('a disallowed file extension in assets/ fails the unexpected-files check', 
 })
 
 test('a blueprints/ dir in assets/ is allowed and reports blueprint.json presence', async (t) => {
-  const assetsWithBlueprints = `${ASSETS_LISTING}<a href="blueprints/">blueprints/</a>`
+  const listing = directory(`${BASE_SVN_PATH}assets/`, [
+    ['banner-772x250.png', false], ['icon-128x128.png', false], ['blueprints/', true]
+  ])
   mockResponses(withMockAgent(t), {
-    'assets/': [200, assetsWithBlueprints],
+    'assets/': [207, listing],
     'assets/blueprints/blueprint.json': [200, '{}']
   })
 
@@ -135,9 +173,11 @@ test('a blueprints/ dir in assets/ is allowed and reports blueprint.json presenc
 })
 
 test('a blueprints/ dir without blueprint.json reports it as optional but missing', async (t) => {
-  const assetsWithBlueprints = `${ASSETS_LISTING}<a href="blueprints/">blueprints/</a>`
+  const listing = directory(`${BASE_SVN_PATH}assets/`, [
+    ['banner-772x250.png', false], ['icon-128x128.png', false], ['blueprints/', true]
+  ])
   mockResponses(withMockAgent(t), {
-    'assets/': [200, assetsWithBlueprints],
+    'assets/': [207, listing],
     'assets/blueprints/blueprint.json': [404, 'Not Found']
   })
 
@@ -149,8 +189,10 @@ test('a blueprints/ dir without blueprint.json reports it as optional but missin
 })
 
 test('a .zip file in trunk/ fails the trunk unexpected-zip check', async (t) => {
-  const trunkWithZip = `${TRUNK_LISTING}<a href="hello-dolly.zip">hello-dolly.zip</a>`
-  mockResponses(withMockAgent(t), { 'trunk/': [200, trunkWithZip] })
+  const listing = directory(`${BASE_SVN_PATH}trunk/`, [
+    ['hello-dolly.php', false], ['readme.txt', false], ['hello-dolly.zip', false]
+  ])
+  mockResponses(withMockAgent(t), { 'trunk/': [207, listing] })
 
   const report = await analyze(SLUG)
 
@@ -160,8 +202,10 @@ test('a .zip file in trunk/ fails the trunk unexpected-zip check', async (t) => 
 })
 
 test('a .zip file in the stable tag folder fails its unexpected-zip check', async (t) => {
-  const tagWithZip = '<a href="../">..</a><a href="hello-dolly.zip">hello-dolly.zip</a>'
-  mockResponses(withMockAgent(t), { 'tags/1.7.2/': [200, tagWithZip] })
+  const listing = directory(`${BASE_SVN_PATH}tags/1.7.2/`, [
+    ['hello-dolly.php', false], ['readme.txt', false], ['hello-dolly.zip', false]
+  ])
+  mockResponses(withMockAgent(t), { 'tags/1.7.2/': [207, listing] })
 
   const report = await analyze(SLUG)
 
@@ -170,14 +214,37 @@ test('a .zip file in the stable tag folder fails its unexpected-zip check', asyn
   assert.match(zipCheck.detail, /hello-dolly\.zip/)
 })
 
+test('the trunk readme is picked from the listing, with no blind GETs', async (t) => {
+  const listing = directory(`${BASE_SVN_PATH}trunk/`, [['README.md', false]])
+  mockResponses(withMockAgent(t), {
+    'trunk/': [207, listing],
+    'trunk/README.md': [200, README_TXT]
+  }, ['trunk/readme.txt'])
+
+  const report = await analyze(SLUG)
+
+  assert.equal(report.meta.error, undefined)
+  assert.equal(check(report, 'trunk', 'readme.txt found').status, 'pass')
+})
+
+test('the tag readme is picked from the tag listing, with no blind GETs', async (t) => {
+  const listing = directory(`${BASE_SVN_PATH}tags/1.7.2/`, [
+    ['hello-dolly.php', false], ['README.md', false]
+  ])
+  mockResponses(withMockAgent(t), {
+    'tags/1.7.2/': [207, listing],
+    'tags/1.7.2/README.md': [200, README_TXT]
+  }, ['tags/1.7.2/readme.txt'])
+
+  const report = await analyze(SLUG)
+
+  assert.equal(check(report, 'stable_tag', 'readme.txt found').status, 'pass')
+})
+
 test('a nonexistent slug reports not_found, not unreachable', async (t) => {
   const pool = withMockAgent(t)
 
-  pool.intercept({ path: `${BASE_PATH}/trunk/readme.txt`, method: 'GET' }).reply(404, 'Not Found')
-  pool.intercept({ path: `${BASE_PATH}/trunk/README.txt`, method: 'GET' }).reply(404, 'Not Found')
-  pool.intercept({ path: `${BASE_PATH}/trunk/readme.md`, method: 'GET' }).reply(404, 'Not Found')
-  pool.intercept({ path: `${BASE_PATH}/trunk/README.md`, method: 'GET' }).reply(404, 'Not Found')
-  pool.intercept({ path: `${BASE_PATH}/trunk/`, method: 'GET' }).reply(404, 'Not Found')
+  pool.intercept({ path: `${BASE_PATH}/trunk/`, method: 'PROPFIND' }).reply(404, 'Not Found')
 
   const report = await analyze(SLUG)
 
@@ -189,14 +256,10 @@ test('a nonexistent slug reports not_found, not unreachable', async (t) => {
   })
 })
 
-test('a fully unreachable mirror reports unreachable, not not_found', async (t) => {
+test('a transport failure on the trunk listing reports unreachable', async (t) => {
   const pool = withMockAgent(t)
 
-  pool.intercept({ path: `${BASE_PATH}/trunk/readme.txt`, method: 'GET' }).replyWithError(new Error('connection refused'))
-  pool.intercept({ path: `${BASE_PATH}/trunk/README.txt`, method: 'GET' }).replyWithError(new Error('connection refused'))
-  pool.intercept({ path: `${BASE_PATH}/trunk/readme.md`, method: 'GET' }).replyWithError(new Error('connection refused'))
-  pool.intercept({ path: `${BASE_PATH}/trunk/README.md`, method: 'GET' }).replyWithError(new Error('connection refused'))
-  pool.intercept({ path: `${BASE_PATH}/trunk/`, method: 'GET' }).replyWithError(new Error('connection refused'))
+  pool.intercept({ path: `${BASE_PATH}/trunk/`, method: 'PROPFIND' }).replyWithError(new Error('connection refused'))
 
   const report = await analyze(SLUG)
 
@@ -204,18 +267,52 @@ test('a fully unreachable mirror reports unreachable, not not_found', async (t) 
   assert.notEqual(report.meta.error, 'not_found')
 })
 
-test('a resolve phase with at least one real response is not_found even if others transport-fail', async (t) => {
+test('a 403 on the trunk listing reports unreachable', async (t) => {
   const pool = withMockAgent(t)
 
-  pool.intercept({ path: `${BASE_PATH}/trunk/readme.txt`, method: 'GET' }).replyWithError(new Error('connection refused'))
-  pool.intercept({ path: `${BASE_PATH}/trunk/README.txt`, method: 'GET' }).reply(404, 'Not Found')
-  pool.intercept({ path: `${BASE_PATH}/trunk/readme.md`, method: 'GET' }).reply(404, 'Not Found')
-  pool.intercept({ path: `${BASE_PATH}/trunk/README.md`, method: 'GET' }).reply(404, 'Not Found')
-  pool.intercept({ path: `${BASE_PATH}/trunk/`, method: 'GET' }).reply(404, 'Not Found')
+  pool.intercept({ path: `${BASE_PATH}/trunk/`, method: 'PROPFIND' }).reply(403, 'Forbidden')
 
   const report = await analyze(SLUG)
 
-  assert.equal(report.meta.error, 'not_found')
+  assert.equal(report.meta.error, 'unreachable')
+})
+
+test('an unparsable trunk listing reports unreachable', async (t) => {
+  const pool = withMockAgent(t)
+
+  pool.intercept({ path: `${BASE_PATH}/trunk/`, method: 'PROPFIND' }).reply(207, 'not a multistatus document')
+
+  const report = await analyze(SLUG)
+
+  assert.equal(report.meta.error, 'unreachable')
+})
+
+test('a 500 on tags/ aborts the run as unreachable, not a missing tags folder', async (t) => {
+  mockResponses(withMockAgent(t), { 'tags/': [500, 'Internal Server Error'] })
+
+  const report = await analyze(SLUG)
+
+  assert.equal(report.meta.error, 'unreachable')
+  assert.deepEqual(report.sections, [])
+  assert.deepEqual(report.summary, { pass: 0, warn: 0, fail: 0, info: 0 })
+})
+
+test('a 429 on the trunk readme aborts the run as unreachable', async (t) => {
+  mockResponses(withMockAgent(t), { 'trunk/readme.txt': [429, 'Too Many Requests'] })
+
+  const report = await analyze(SLUG)
+
+  assert.equal(report.meta.error, 'unreachable')
+  assert.deepEqual(report.sections, [])
+})
+
+test('a 500 on a trunk PHP file aborts the run as unreachable', async (t) => {
+  mockResponses(withMockAgent(t), { 'trunk/hello-dolly.php': [500, 'Internal Server Error'] })
+
+  const report = await analyze(SLUG)
+
+  assert.equal(report.meta.error, 'unreachable')
+  assert.deepEqual(report.sections, [])
 })
 
 test('missing assets/ warns but does not fail other sections', async (t) => {
@@ -230,8 +327,8 @@ test('missing assets/ warns but does not fail other sections', async (t) => {
 })
 
 test('a missing main PHP file cascades warns through the trunk section', async (t) => {
-  const listingWithoutPhp = '<a href="../">..</a><a href="readme.txt">readme.txt</a>'
-  mockResponses(withMockAgent(t), { 'trunk/': [200, listingWithoutPhp] })
+  const listing = directory(`${BASE_SVN_PATH}trunk/`, [['readme.txt', false]])
+  mockResponses(withMockAgent(t), { 'trunk/': [207, listing] })
 
   const report = await analyze(SLUG)
 

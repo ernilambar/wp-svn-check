@@ -23,23 +23,23 @@ function extensionOf (name) {
 }
 
 /**
- * Try each relative path in order, returning the first HTTP 200. Keeps every
- * attempt so the resolve-phase bail-out can tell a real "all 404" from a
- * transport-dead mirror.
+ * Pick the readme filename from a fetched directory listing, honoring
+ * README_CANDIDATES order. Avoids blind GETs for names that are not there.
  */
-async function fetchFirstOk (baseUrl, relativePaths) {
-  const attempts = []
+function pickReadmeName (items) {
+  return README_CANDIDATES.find(
+    (candidate) => items.some((item) => !item.is_dir && item.name === candidate)
+  ) ?? null
+}
 
-  for (const relativePath of relativePaths) {
-    const result = await fetchRaw(baseUrl, relativePath)
-    attempts.push(result)
-
-    if (result.code === 200) {
-      return { ...result, ok: true, attempts }
-    }
-  }
-
-  return { code: 0, body: '', transportError: false, ok: false, attempts }
+/**
+ * A mirror-side failure mid-run must never surface as a partial report that
+ * blames the plugin. Build a fresh report so earlier sections are discarded.
+ */
+function unreachableReport (slug, baseUrl) {
+  return createReportBuilder(slug)
+    .meta({ error: 'unreachable', svn_url: baseUrl })
+    .build()
 }
 
 /**
@@ -78,12 +78,16 @@ async function findMainPluginFile (baseUrl, slug, trunkItems) {
 
     const result = await fetchRaw(baseUrl, `trunk/${name}`)
 
+    if (result.transportError) {
+      return { file: null, content: '', transportError: true }
+    }
+
     if (result.code === 200 && result.body.includes('Plugin Name:')) {
-      return { file: name, content: result.body }
+      return { file: name, content: result.body, transportError: false }
     }
   }
 
-  return { file: null, content: '' }
+  return { file: null, content: '', transportError: false }
 }
 
 /**
@@ -101,12 +105,21 @@ function addZipFileCheck (builder, label, items) {
 }
 
 /**
- * Add checks for the tags/{stable_tag}/ folder: readme.txt fallback chain,
- * stable-tag-matches-trunk, main PHP file, version-matches-trunk.
+ * Add checks for the tags/{stable_tag}/ folder: readme from the tag listing,
+ * stable-tag-matches-trunk, main PHP file, version-matches-trunk. Returns
+ * true when a mirror request failed, so the caller can abort the report.
  */
 async function addStableTagChecks (builder, baseUrl, tag, pluginFile, trunkStable, trunkVersion, tagItems) {
-  const readmeResult = await fetchFirstOk(baseUrl, README_CANDIDATES.map((name) => `tags/${tag}/${name}`))
-  const readmeOk = readmeResult.ok
+  const readmeName = pickReadmeName(tagItems)
+  const readmeResult = readmeName
+    ? await fetchRaw(baseUrl, `tags/${tag}/${readmeName}`)
+    : { code: 404, body: '', transportError: false }
+
+  if (readmeResult.transportError) {
+    return true
+  }
+
+  const readmeOk = readmeResult.code === 200
 
   builder.check(
     'readme.txt found',
@@ -135,6 +148,11 @@ async function addStableTagChecks (builder, baseUrl, tag, pluginFile, trunkStabl
   }
 
   const phpResult = await fetchRaw(baseUrl, `tags/${tag}/${pluginFile}`)
+
+  if (phpResult.transportError) {
+    return true
+  }
+
   const phpOk = phpResult.code === 200
 
   builder.check(
@@ -172,6 +190,8 @@ async function addStableTagChecks (builder, baseUrl, tag, pluginFile, trunkStabl
   }
 
   addZipFileCheck(builder, 'No unexpected .zip files', tagItems)
+
+  return false
 }
 
 function addAssetsChecks (builder, items) {
@@ -224,6 +244,11 @@ function addAssetsChecks (builder, items) {
 
 async function addBlueprintCheck (builder, baseUrl) {
   const result = await fetchRaw(baseUrl, 'assets/blueprints/blueprint.json')
+
+  if (result.transportError) {
+    return true
+  }
+
   const found = result.code === 200
 
   builder.check(
@@ -233,6 +258,8 @@ async function addBlueprintCheck (builder, baseUrl) {
       ? 'Found — Live Preview is active'
       : 'Not found — optional but needed to activate Live Preview'
   )
+
+  return false
 }
 
 async function addRequiredPluginsChecks (builder, requiresPlugins) {
@@ -272,42 +299,70 @@ async function addRequiredPluginsChecks (builder, requiresPlugins) {
 }
 
 /**
- * Fetches a plugin's SVN repo and builds a report. The resolve-phase
- * not_found/unreachable bail-out below distinguishes a genuinely missing
- * plugin from a mirror that couldn't be reached, rather than collapsing
- * both into "not found".
+ * Fetches a plugin's SVN repo and builds a report. The resolve phase
+ * distinguishes a genuinely missing plugin from a mirror that couldn't be
+ * reached, aborting the whole run as unreachable rather than reporting
+ * tool-side failures as plugin problems.
  */
 export async function analyze (slug) {
   const baseUrl = buildBaseUrl(slug)
   const builder = createReportBuilder(slug)
 
-  const readmeResult = await fetchFirstOk(baseUrl, README_CANDIDATES.map((name) => `trunk/${name}`))
-  const readmeOk = readmeResult.ok
-  const readmeData = readmeOk ? parseReadme(readmeResult.body) : {}
-
   const trunkDir = await fetchDirectory(baseUrl, 'trunk/')
-  const trunkExists = trunkDir.exists || readmeOk
 
-  if (!trunkExists) {
-    const resolveAttempts = [...readmeResult.attempts, { transportError: trunkDir.transportError }]
-    const anyRealResponse = resolveAttempts.some((attempt) => !attempt.transportError)
+  if (trunkDir.transportError) {
+    return unreachableReport(slug, baseUrl)
+  }
 
+  if (!trunkDir.exists) {
     return builder
-      .meta({ error: anyRealResponse ? 'not_found' : 'unreachable', svn_url: baseUrl })
+      .meta({ error: 'not_found', svn_url: baseUrl })
       .build()
   }
 
-  const { file: pluginFile, content: phpContent } = await findMainPluginFile(baseUrl, slug, trunkDir.items)
+  const readmeName = pickReadmeName(trunkDir.items)
+  const readmeResult = readmeName
+    ? await fetchRaw(baseUrl, `trunk/${readmeName}`)
+    : { code: 404, body: '', transportError: false }
+
+  if (readmeResult.transportError) {
+    return unreachableReport(slug, baseUrl)
+  }
+
+  const readmeOk = readmeResult.code === 200
+  const readmeData = readmeOk ? parseReadme(readmeResult.body) : {}
+
+  const { file: pluginFile, content: phpContent, transportError: pluginError } = await findMainPluginFile(baseUrl, slug, trunkDir.items)
+
+  if (pluginError) {
+    return unreachableReport(slug, baseUrl)
+  }
+
   const phpData = phpContent ? parsePluginHeaders(phpContent) : {}
 
   const rootDir = await fetchDirectory(baseUrl, '')
 
+  if (rootDir.transportError) {
+    return unreachableReport(slug, baseUrl)
+  }
+
   const tagsDir = await fetchDirectory(baseUrl, 'tags/')
+
+  if (tagsDir.transportError) {
+    return unreachableReport(slug, baseUrl)
+  }
+
   const tagsExists = tagsDir.exists
 
   const assetsDir = await fetchDirectory(baseUrl, 'assets/')
+
+  if (assetsDir.transportError) {
+    return unreachableReport(slug, baseUrl)
+  }
+
   const assetsExists = assetsDir.exists
 
+  const trunkExists = trunkDir.exists
   const rawStableTag = readmeData.stable_tag ?? null
   const stableTag = rawStableTag && isSafeSegment(rawStableTag) ? rawStableTag : null
   const trunkVersion = phpData.Version ?? null
@@ -399,6 +454,11 @@ export async function analyze (slug) {
     builder.section('stable_tag', `tags/${stableTag}/`)
 
     const tagDir = await fetchDirectory(baseUrl, `tags/${stableTag}/`)
+
+    if (tagDir.transportError) {
+      return unreachableReport(slug, baseUrl)
+    }
+
     const tagExists = tagDir.exists
 
     builder.check(
@@ -408,7 +468,11 @@ export async function analyze (slug) {
     )
 
     if (tagExists && pluginFile) {
-      await addStableTagChecks(builder, baseUrl, stableTag, pluginFile, stableTag, trunkVersion, tagDir.items)
+      const aborted = await addStableTagChecks(builder, baseUrl, stableTag, pluginFile, stableTag, trunkVersion, tagDir.items)
+
+      if (aborted) {
+        return unreachableReport(slug, baseUrl)
+      }
     }
   }
 
@@ -416,7 +480,11 @@ export async function analyze (slug) {
   const { hasBlueprintsDir } = addAssetsChecks(builder, assetsDir.items)
 
   if (hasBlueprintsDir) {
-    await addBlueprintCheck(builder, baseUrl)
+    const aborted = await addBlueprintCheck(builder, baseUrl)
+
+    if (aborted) {
+      return unreachableReport(slug, baseUrl)
+    }
   }
 
   return builder.build()
